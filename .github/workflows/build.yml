@@ -1,0 +1,1154 @@
+name: Build with map
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract original plugin sources from the old build workflow
+        run: |
+          SRC=$(grep -l "base64 -d > plugin.tar.xz" .github/workflows/*.yml | grep -v "build-with-map" | head -1)
+          echo "Источник: $SRC"
+          test -n "$SRC"
+          awk '/<<.END_OF_PLUGIN.$/{f=1;next} /^ *END_OF_PLUGIN$/{f=0} f' "$SRC" | tr -d ' \r' | base64 -d > plugin.tar.xz
+          tar -xJf plugin.tar.xz
+          ls EndAuth
+
+      - name: Add Decay command and map archive
+        run: |
+          cat > Decay.java <<'END_OF_FILE_0'
+          package com.olo.endauth; // <-- замени на пакет своего плагина
+
+          import org.bukkit.Axis;
+          import org.bukkit.Bukkit;
+          import org.bukkit.HeightMap;
+          import org.bukkit.Location;
+          import org.bukkit.Material;
+          import org.bukkit.World;
+          import org.bukkit.block.Block;
+          import org.bukkit.block.BlockFace;
+          import org.bukkit.block.data.BlockData;
+          import org.bukkit.block.data.MultipleFacing;
+          import org.bukkit.block.data.Orientable;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabCompleter;
+          import org.bukkit.entity.Player;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.scheduler.BukkitRunnable;
+
+          import java.io.BufferedWriter;
+          import java.io.File;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Deque;
+          import java.util.List;
+          import java.util.Random;
+
+          /**
+           * /decay start [радиус]  - превращает спавн в "2b2t-руины":
+           *   булыжник/незерак, порталы в незер, огромные пирамиды и треугольные клинья (лавакасты),
+           *   тысячи отдельных летающих блоков (булыжник, камень, незерак, глина, обсидиан),
+           *   лианы, снизу ВСЁ уничтожено (нет днища).
+           * /decay clear           - убирает всё, что поставил /decay start.
+           * Уничтоженный рельеф (низ/кольцо вокруг острова) вернуть нельзя - делай бэкап мира!
+           */
+          public class Decay implements CommandExecutor, TabCompleter {
+
+              private static final BlockFace[] H = {BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST};
+
+              private final JavaPlugin plugin;
+              private final File undoFile;
+              private final Deque<Runnable> queue = new ArrayDeque<>();
+              private final List<int[]> placed = new ArrayList<>();
+              private final Random rnd = new Random();
+
+              private String undoWorld = null;
+              private World world;
+              private boolean busy = false;
+              private int cx, cz, baseY, radius;
+
+              public Decay(JavaPlugin plugin) {
+                  this.plugin = plugin;
+                  this.undoFile = new File(plugin.getDataFolder(), "decay-undo.txt");
+                  loadUndo();
+              }
+
+              // ---------------------------------------------------------------- команды
+
+              @Override
+              public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+                  if (!sender.isOp() && !sender.hasPermission("endauth.decay")) {
+                      sender.sendMessage("§cНет прав.");
+                      return true;
+                  }
+                  if (args.length == 0) {
+                      sender.sendMessage("§e/decay start [радиус] §7- сгенерировать руины на спавне");
+                      sender.sendMessage("§e/decay clear §7- убрать сгенерированное");
+                      return true;
+                  }
+                  if (busy) {
+                      sender.sendMessage("§cУже идёт работа, подожди.");
+                      return true;
+                  }
+                  if (args[0].equalsIgnoreCase("start")) {
+                      if (!placed.isEmpty()) {
+                          sender.sendMessage("§cСначала /decay clear (в мире уже есть сгенерированное).");
+                          return true;
+                      }
+                      int r = 48;
+                      if (args.length > 1) {
+                          try { r = Integer.parseInt(args[1]); } catch (NumberFormatException ignored) { }
+                      }
+                      r = Math.max(16, Math.min(120, r));
+                      World w = (sender instanceof Player p) ? p.getWorld() : Bukkit.getWorlds().get(0);
+                      start(sender, w, r);
+                  } else if (args[0].equalsIgnoreCase("clear")) {
+                      clear(sender);
+                  } else {
+                      sender.sendMessage("§c/decay <start|clear>");
+                  }
+                  return true;
+              }
+
+              @Override
+              public List<String> onTabComplete(CommandSender s, Command c, String l, String[] a) {
+                  if (a.length == 1) {
+                      List<String> out = new ArrayList<>();
+                      for (String o : List.of("start", "clear")) if (o.startsWith(a[0].toLowerCase())) out.add(o);
+                      return out;
+                  }
+                  return List.of();
+              }
+
+              // ---------------------------------------------------------------- start
+
+              private void start(CommandSender sender, World w, int r) {
+                  busy = true;
+                  world = w;
+                  radius = r;
+                  Location sp = w.getSpawnLocation();
+                  cx = sp.getBlockX();
+                  cz = sp.getBlockZ();
+                  baseY = w.getHighestBlockYAt(cx, cz, HeightMap.MOTION_BLOCKING_NO_LEAVES);
+                  undoWorld = w.getName();
+
+                  sender.sendMessage("§eГенерация началась (радиус " + r + "), это займёт немного времени...");
+
+                  final int ring = 10; // пустое кольцо вокруг острова, там уничтожается всё
+                  int R = r + ring;
+                  for (int dx = -R; dx <= R; dx++) {
+                      for (int dz = -R; dz <= R; dz++) {
+                          double d = Math.sqrt(dx * dx + dz * dz);
+                          double ang = Math.atan2(dz, dx);
+                          double eff = r * (0.82 + 0.12 * Math.sin(ang * 3 + 1.3) + 0.06 * Math.cos(ang * 7));
+                          if (d > eff + ring) continue;
+                          final int x = cx + dx, z = cz + dz;
+                          final boolean inIsland = d <= eff;
+                          final double fd = d, feff = eff;
+                          queue.add(() -> column(x, z, inIsland, fd, feff));
+                      }
+                  }
+
+                  // лавакасты: 3 пирамиды + 3 треугольных клина (призмы), без лавы
+                  for (int i = 0; i < 3; i++) {
+                      double ang = rnd.nextDouble() * Math.PI * 2;
+                      double dist = r * (0.25 + rnd.nextDouble() * 0.3);
+                      final int px = cx + (int) (Math.cos(ang) * dist);
+                      final int pz = cz + (int) (Math.sin(ang) * dist);
+                      pyramid(px, pz, 10 + rnd.nextInt(Math.max(1, r / 3)));
+                  }
+                  for (int i = 0; i < 3; i++) {
+                      double ang = rnd.nextDouble() * Math.PI * 2;
+                      double dist = r * (0.2 + rnd.nextDouble() * 0.35);
+                      final int px = cx + (int) (Math.cos(ang) * dist);
+                      final int pz = cz + (int) (Math.sin(ang) * dist);
+                      wedge(px, pz, 8 + rnd.nextInt(Math.max(1, r / 4)), 20 + rnd.nextInt(Math.max(1, r / 2)), rnd.nextBoolean());
+                  }
+
+                  // порталы в незер
+                  for (int i = 0; i < 5; i++) {
+                      double ang = rnd.nextDouble() * Math.PI * 2;
+                      double dist = r * (0.2 + rnd.nextDouble() * 0.5);
+                      final int px = cx + (int) (Math.cos(ang) * dist);
+                      final int pz = cz + (int) (Math.sin(ang) * dist);
+                      final boolean axisX = rnd.nextBoolean();
+                      queue.add(() -> portal(px, pz, axisX));
+                  }
+
+                  // немного лиан по краю острова
+                  queue.add(this::islandVines);
+
+                  // очень много отдельных летающих блоков
+                  final int total = 1500 + r * 40;
+                  final int perTask = 150;
+                  for (int t = 0; t < total; t += perTask) {
+                      queue.add(() -> {
+                          for (int k = 0; k < perTask; k++) {
+                              double ang = rnd.nextDouble() * Math.PI * 2;
+                              double dist = Math.sqrt(rnd.nextDouble()) * radius * 2.3;
+                              int bx = cx + (int) (Math.cos(ang) * dist);
+                              int bz = cz + (int) (Math.sin(ang) * dist);
+                              int by = baseY + 10 + rnd.nextInt(110);
+                              put(bx, by, bz, randomDebris());
+                              if (rnd.nextInt(14) == 0) { // иногда лианы сползают вниз
+                                  BlockFace f = H[rnd.nextInt(4)];
+                                  hangVine(bx + f.getModX(), by, bz + f.getModZ(), f.getOppositeFace(), 3 + rnd.nextInt(6));
+                              }
+                          }
+                      });
+                  }
+
+                  runQueue(() -> {
+                      saveUndo();
+                      busy = false;
+                      sender.sendMessage("§aГотово! Поставлено блоков: " + placed.size() + ". Убрать: /decay clear");
+                  });
+              }
+
+              private int surf(int x, int z) {
+                  return baseY + (int) Math.round(1.5 * Math.sin(x * 0.11) + 1.5 * Math.cos(z * 0.09));
+              }
+
+              private void column(int x, int z, boolean inIsland, double d, double eff) {
+                  int min = world.getMinHeight();
+                  int top = Math.min(world.getMaxHeight() - 1, world.getHighestBlockYAt(x, z) + 10);
+
+                  if (!inIsland) { // кольцо: уничтожаем всё
+                      for (int y = min; y <= top; y++) clear(x, y, z);
+                      return;
+                  }
+                  int s = surf(x, z);
+                  int depth = 3 + (int) ((1 - d / eff) * 10) + rnd.nextInt(3);
+                  int bottom = s - depth;
+
+                  // низ уничтожен: ничего нет, даже бедрока
+                  for (int y = min; y < bottom; y++) clear(x, y, z);
+
+                  double n = Math.sin(x * 0.07) + Math.cos(z * 0.08) + Math.sin((x + z) * 0.05);
+                  Material m = n > 1.0 ? Material.NETHERRACK : Material.COBBLESTONE;
+                  for (int y = bottom; y <= s; y++) {
+                      if (y == s && rnd.nextInt(25) == 0) { clear(x, y, z); continue; } // дырки
+                      put(x, y, z, m);
+                  }
+                  for (int y = s + 1; y <= top; y++) clear(x, y, z); // деревья, огонь и т.д.
+              }
+
+              private void pyramid(int px, int pz, int h0) {
+                  int y0 = surf(px, pz) + 1;
+                  for (int i = 0; i <= h0; i++) {
+                      final int layer = i, half = h0 - i;
+                      queue.add(() -> {
+                          int y = y0 + layer;
+                          for (int dx = -half; dx <= half; dx++)
+                              for (int dz = -half; dz <= half; dz++)
+                                  put(px + dx, y, pz + dz, Material.COBBLESTONE);
+                      });
+                  }
+              }
+
+              /** Треугольный лавакаст: призма, в разрезе треугольник, длина len. */
+              private void wedge(int px, int pz, int h0, int len, boolean alongX) {
+                  int y0 = surf(px, pz) + 1;
+                  for (int i = 0; i <= h0; i++) {
+                      final int layer = i, half = h0 - i;
+                      queue.add(() -> {
+                          int y = y0 + layer;
+                          for (int a = -half; a <= half; a++)
+                              for (int l = 0; l < len; l++) {
+                                  int x = alongX ? px + l : px + a;
+                                  int z = alongX ? pz + a : pz + l;
+                                  put(x, y, z, Material.COBBLESTONE);
+                              }
+                      });
+                  }
+              }
+
+              private Material randomDebris() {
+                  int n = rnd.nextInt(100);
+                  if (n < 40) return Material.COBBLESTONE;
+                  if (n < 60) return Material.STONE;
+                  if (n < 75) return Material.NETHERRACK;
+                  if (n < 88) return Material.CLAY;
+                  return Material.OBSIDIAN;
+              }
+
+              private void portal(int px, int pz, boolean axisX) {
+                  int y0 = 0;
+                  for (int i = 0; i < 4; i++) {
+                      int x = axisX ? px + i : px, z = axisX ? pz : pz + i;
+                      y0 = Math.max(y0, surf(x, z));
+                  }
+                  y0 += 1;
+                  for (int i = 0; i < 4; i++) {
+                      int x = axisX ? px + i : px, z = axisX ? pz : pz + i;
+                      for (int y = surf(x, z) + 1; y < y0; y++) put(x, y, z, Material.COBBLESTONE); // опора
+                      for (int j = 0; j < 5; j++) {
+                          boolean edge = i == 0 || i == 3 || j == 0 || j == 4;
+                          if (edge) {
+                              put(x, y0 + j, z, Material.OBSIDIAN);
+                          } else {
+                              BlockData d = Bukkit.createBlockData(Material.NETHER_PORTAL);
+                              ((Orientable) d).setAxis(axisX ? Axis.X : Axis.Z);
+                              putData(x, y0 + j, z, d);
+                          }
+                      }
+                  }
+              }
+
+              private void islandVines() {
+                  for (int n = 0; n < 25; n++) {
+                      double ang = rnd.nextDouble() * Math.PI * 2;
+                      double dist = radius * (0.6 + rnd.nextDouble() * 0.35);
+                      int x = cx + (int) (Math.cos(ang) * dist), z = cz + (int) (Math.sin(ang) * dist);
+                      int s = surf(x, z);
+                      if (!solid(x, s, z)) continue;
+                      for (BlockFace f : H) {
+                          int nx = x + f.getModX(), nz = z + f.getModZ();
+                          if (!solid(nx, s, nz)) {
+                              hangVine(nx, s, nz, f.getOppositeFace(), 3 + rnd.nextInt(8));
+                              break;
+                          }
+                      }
+                  }
+              }
+
+              private void hangVine(int x, int y, int z, BlockFace face, int len) {
+                  for (int k = 0; k < len; k++) {
+                      int yy = y - k;
+                      if (yy < world.getMinHeight() || solid(x, yy, z)) break;
+                      MultipleFacing d = (MultipleFacing) Bukkit.createBlockData(Material.VINE);
+                      d.setFace(face, true);
+                      putData(x, yy, z, d);
+                  }
+              }
+
+              // ---------------------------------------------------------------- clear
+
+              private void clear(CommandSender sender) {
+                  if (placed.isEmpty() || undoWorld == null) {
+                      sender.sendMessage("§eНечего чистить.");
+                      return;
+                  }
+                  World w = Bukkit.getWorld(undoWorld);
+                  if (w == null) {
+                      sender.sendMessage("§cМир " + undoWorld + " не найден.");
+                      return;
+                  }
+                  busy = true;
+                  sender.sendMessage("§eОчистка...");
+                  final List<int[]> list = new ArrayList<>(placed);
+                  for (int i = 0; i < list.size(); i += 1500) {
+                      final int from = i, to = Math.min(list.size(), i + 1500);
+                      queue.add(() -> {
+                          for (int j = from; j < to; j++) {
+                              int[] p = list.get(j);
+                              Block b = w.getBlockAt(p[0], p[1], p[2]);
+                              if (!b.getType().isAir()) b.setType(Material.AIR, false);
+                          }
+                      });
+                  }
+                  runQueue(() -> {
+                      placed.clear();
+                      undoFile.delete();
+                      busy = false;
+                      sender.sendMessage("§aСгенерированное убрано. (Уничтоженный рельеф не восстанавливается.)");
+                  });
+              }
+
+              // ---------------------------------------------------------------- утилиты
+
+              private void runQueue(Runnable onDone) {
+                  new BukkitRunnable() {
+                      @Override
+                      public void run() {
+                          long end = System.nanoTime() + 30_000_000L; // ~30 мс на тик
+                          while (!queue.isEmpty() && System.nanoTime() < end) queue.poll().run();
+                          if (queue.isEmpty()) {
+                              cancel();
+                              onDone.run();
+                          }
+                      }
+                  }.runTaskTimer(plugin, 1L, 1L);
+              }
+
+              private boolean solid(int x, int y, int z) {
+                  return !world.getBlockAt(x, y, z).getType().isAir();
+              }
+
+              private void clear(int x, int y, int z) {
+                  Block b = world.getBlockAt(x, y, z);
+                  if (!b.getType().isAir()) b.setType(Material.AIR, false);
+              }
+
+              private void put(int x, int y, int z, Material m) {
+                  if (y < world.getMinHeight() || y >= world.getMaxHeight()) return;
+                  world.getBlockAt(x, y, z).setType(m, false);
+                  placed.add(new int[]{x, y, z});
+              }
+
+              private void putData(int x, int y, int z, BlockData d) {
+                  if (y < world.getMinHeight() || y >= world.getMaxHeight()) return;
+                  world.getBlockAt(x, y, z).setBlockData(d, false);
+                  placed.add(new int[]{x, y, z});
+              }
+
+              private void saveUndo() {
+                  try {
+                      plugin.getDataFolder().mkdirs();
+                      try (BufferedWriter w = Files.newBufferedWriter(undoFile.toPath(), StandardCharsets.UTF_8)) {
+                          w.write(undoWorld);
+                          w.newLine();
+                          for (int[] p : placed) {
+                              w.write(p[0] + " " + p[1] + " " + p[2]);
+                              w.newLine();
+                          }
+                      }
+                  } catch (Exception e) {
+                      plugin.getLogger().warning("Decay: не удалось сохранить undo: " + e.getMessage());
+                  }
+              }
+
+              private void loadUndo() {
+                  if (!undoFile.exists()) return;
+                  try {
+                      List<String> lines = Files.readAllLines(undoFile.toPath(), StandardCharsets.UTF_8);
+                      if (lines.isEmpty()) return;
+                      undoWorld = lines.get(0).trim();
+                      for (int i = 1; i < lines.size(); i++) {
+                          String[] a = lines.get(i).trim().split(" ");
+                          if (a.length == 3) placed.add(new int[]{Integer.parseInt(a[0]), Integer.parseInt(a[1]), Integer.parseInt(a[2])});
+                      }
+                  } catch (Exception e) {
+                      plugin.getLogger().warning("Decay: не удалось прочитать undo: " + e.getMessage());
+                  }
+              }
+          }
+          END_OF_FILE_0
+          cat > MapArchive.java <<'END_OF_FILE_1'
+          package com.olo.endauth; // <-- замени на пакет своего плагина
+
+          import org.bukkit.Bukkit;
+          import org.bukkit.ChunkSnapshot;
+          import org.bukkit.Material;
+          import org.bukkit.World;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabCompleter;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.BlockBreakEvent;
+          import org.bukkit.event.block.BlockPlaceEvent;
+          import org.bukkit.event.server.PluginDisableEvent;
+          import org.bukkit.event.world.ChunkLoadEvent;
+          import org.bukkit.plugin.java.JavaPlugin;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.DataInputStream;
+          import java.io.DataOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardOpenOption;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.Collections;
+          import java.util.HashSet;
+          import java.util.HashMap;
+          import java.util.Iterator;
+          import java.util.LinkedHashMap;
+          import java.util.LinkedHashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.atomic.AtomicBoolean;
+          import java.util.stream.Stream;
+          import java.util.zip.CRC32;
+          import java.util.zip.Deflater;
+          import java.util.zip.GZIPInputStream;
+          import java.util.zip.GZIPOutputStream;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipOutputStream;
+
+          /**
+           * Архив карты мира.
+           *  - плагин рисует карту сверху по загруженным чанкам и хранит её в кэше;
+           *  - раз в N минут (map.yml: snapshot-minutes) и по /map snap сохраняет картинки (PNG) на диск;
+           *    сохраняются только тайлы, которые изменились с прошлого раза, так что история занимает мало места;
+           *  - /map arhv собирает всё в один HTML-сайт (plugins/<плагин>/map-site/index.html) и zip (map-site.zip).
+           * Сайт статический: открывается двойным кликом по index.html, веб-сервер не нужен.
+           */
+          public class MapArchive implements Listener, CommandExecutor, TabCompleter {
+
+              private record ChunkKey(String world, int x, int z) { }
+
+              private static final int TILE_CHUNKS = 8; // тайл = 8x8 чанков = 128x128 пикселей
+
+              private final JavaPlugin plugin;
+              private final File siteDir, tilesDir, indexFile, snapsFile, zipFile;
+              private final Map<String, Map<Long, int[]>> maps = new ConcurrentHashMap<>();
+              private final Set<ChunkKey> dirty = new LinkedHashSet<>(); // только главный поток
+              private final Map<String, Integer> lastHash = new ConcurrentHashMap<>();
+              private final AtomicBoolean busy = new AtomicBoolean(false);
+
+              private int taskId = -1, tick = 0, saveTaskId = -1;
+              private int snapshotMinutes, refreshSeconds, perTick, maxChunks;
+              private boolean capWarned = false, stopped = false;
+
+              public MapArchive(JavaPlugin plugin) {
+                  this.plugin = plugin;
+                  this.siteDir = new File(plugin.getDataFolder(), "map-site");
+                  this.tilesDir = new File(siteDir, "tiles");
+                  this.indexFile = new File(siteDir, "index.txt");
+                  this.snapsFile = new File(siteDir, "snapshots.txt");
+                  this.zipFile = new File(plugin.getDataFolder(), "map-site.zip");
+              }
+
+              // ---------------------------------------------------------------- запуск / остановка
+
+              public void start() {
+                  loadConfig();
+                  tilesDir.mkdirs();
+                  primeHashes();
+                  for (World w : Bukkit.getWorlds()) loadCache(w.getName());
+                  Bukkit.getPluginManager().registerEvents(this, plugin);
+                  taskId = Bukkit.getScheduler().runTaskTimer(plugin, this::onTick, 40L, 1L).getTaskId();
+                  saveTaskId = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, this::saveAll, 12000L, 12000L).getTaskId();
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      for (World w : Bukkit.getWorlds())
+                          for (var c : w.getLoadedChunks()) dirty.add(new ChunkKey(w.getName(), c.getX(), c.getZ()));
+                  }, 60L);
+                  if (snapshotMinutes > 0) {
+                      long period = snapshotMinutes * 1200L;
+                      Bukkit.getScheduler().runTaskTimer(plugin, () -> snapshot(null), period, period);
+                  }
+                  plugin.getLogger().info("Архив карты: картинки сохраняются в " + siteDir.getPath()
+                          + (snapshotMinutes > 0 ? " каждые " + snapshotMinutes + " мин." : " (авто-снимки выключены)"));
+              }
+
+              public void stop() {
+                  if (stopped) return;
+                  stopped = true;
+                  if (taskId != -1) Bukkit.getScheduler().cancelTask(taskId);
+                  if (saveTaskId != -1) Bukkit.getScheduler().cancelTask(saveTaskId);
+                  saveAll();
+              }
+
+              @EventHandler
+              public void onDisable(PluginDisableEvent e) {
+                  if (e.getPlugin() == plugin) stop();
+              }
+
+              private void loadConfig() {
+                  File f = new File(plugin.getDataFolder(), "map.yml");
+                  if (!f.exists()) {
+                      try {
+                          plugin.getDataFolder().mkdirs();
+                          Files.writeString(f.toPath(),
+                                  "# Как часто сохранять снимок карты (минуты). 0 = только вручную: /map snap\nsnapshot-minutes: 30\n"
+                                          + "# Как часто обновлять чанки вокруг игроков (секунды)\nrefresh-seconds: 5\n"
+                                          + "# Сколько чанков рисовать за тик\nchunks-per-tick: 4\n"
+                                          + "# Максимум чанков в кэше карты (~1 КБ на чанк)\nmax-cached-chunks: 40000\n",
+                                  StandardCharsets.UTF_8);
+                      } catch (Exception ignored) { }
+                  }
+                  YamlConfiguration y = YamlConfiguration.loadConfiguration(f);
+                  snapshotMinutes = Math.max(0, y.getInt("snapshot-minutes", 30));
+                  refreshSeconds = Math.max(1, y.getInt("refresh-seconds", 5));
+                  perTick = Math.max(1, y.getInt("chunks-per-tick", 4));
+                  maxChunks = Math.max(1000, y.getInt("max-cached-chunks", 40000));
+              }
+
+              // ---------------------------------------------------------------- команды
+
+              @Override
+              public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+                  if (!sender.isOp() && !sender.hasPermission("endauth.map")) {
+                      sender.sendMessage("§cНет прав.");
+                      return true;
+                  }
+                  String sub = args.length > 0 ? args[0].toLowerCase() : "";
+                  switch (sub) {
+                      case "snap" -> snapshot(sender);
+                      case "arhv", "archive" -> buildSite(sender);
+                      case "info" -> {
+                          int chunks = 0;
+                          for (Map<Long, int[]> m : maps.values()) chunks += m.size();
+                          sender.sendMessage("§eЧанков в кэше: " + chunks + ", снимков: " + countLines(snapsFile)
+                                  + ", папка: " + siteDir.getPath());
+                      }
+                      default -> {
+                          sender.sendMessage("§e/map snap §7- сохранить снимок карты сейчас");
+                          sender.sendMessage("§e/map arhv §7- собрать все картинки в один сайт + zip");
+                          sender.sendMessage("§e/map info §7- сколько всего сохранено");
+                      }
+                  }
+                  return true;
+              }
+
+              @Override
+              public List<String> onTabComplete(CommandSender s, Command c, String l, String[] a) {
+                  if (a.length != 1) return List.of();
+                  List<String> out = new ArrayList<>();
+                  for (String o : List.of("snap", "arhv", "info")) if (o.startsWith(a[0].toLowerCase())) out.add(o);
+                  return out;
+              }
+
+              private int countLines(File f) {
+                  try {
+                      return f.exists() ? (int) Files.lines(f.toPath(), StandardCharsets.UTF_8).count() : 0;
+                  } catch (Exception e) {
+                      return 0;
+                  }
+              }
+
+              // ---------------------------------------------------------------- события и тики
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onChunkLoad(ChunkLoadEvent e) {
+                  dirty.add(new ChunkKey(e.getWorld().getName(), e.getChunk().getX(), e.getChunk().getZ()));
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onBreak(BlockBreakEvent e) {
+                  dirty.add(new ChunkKey(e.getBlock().getWorld().getName(), e.getBlock().getX() >> 4, e.getBlock().getZ() >> 4));
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onPlace(BlockPlaceEvent e) {
+                  dirty.add(new ChunkKey(e.getBlock().getWorld().getName(), e.getBlock().getX() >> 4, e.getBlock().getZ() >> 4));
+              }
+
+              private void onTick() {
+                  tick++;
+                  if (tick % (refreshSeconds * 20) == 0) {
+                      for (Player p : Bukkit.getOnlinePlayers()) {
+                          int pcx = p.getLocation().getBlockX() >> 4, pcz = p.getLocation().getBlockZ() >> 4;
+                          String wn = p.getWorld().getName();
+                          for (int dx = -6; dx <= 6; dx++)
+                              for (int dz = -6; dz <= 6; dz++) dirty.add(new ChunkKey(wn, pcx + dx, pcz + dz));
+                      }
+                  }
+                  int n = 0;
+                  Iterator<ChunkKey> it = dirty.iterator();
+                  while (it.hasNext() && n < perTick) {
+                      ChunkKey k = it.next();
+                      it.remove();
+                      World w = Bukkit.getWorld(k.world());
+                      if (w == null) continue;
+                      try {
+                          render(w, k.x(), k.z());
+                      } catch (Throwable ignored) { }
+                      n++;
+                  }
+              }
+
+              // ---------------------------------------------------------------- рендер чанка
+
+              private static long key(int x, int z) {
+                  return ((long) x << 32) | (z & 0xffffffffL);
+              }
+
+              private void render(World w, int cx, int cz) {
+                  if (!w.isChunkLoaded(cx, cz)) return;
+                  Map<Long, int[]> map = maps.computeIfAbsent(w.getName(), n -> new ConcurrentHashMap<>());
+                  long k = key(cx, cz);
+                  if (map.size() >= maxChunks && !map.containsKey(k)) {
+                      if (!capWarned) {
+                          capWarned = true;
+                          plugin.getLogger().warning("Карта: достигнут лимит кэша чанков (" + maxChunks + "), новые чанки не добавляются.");
+                      }
+                      return;
+                  }
+                  ChunkSnapshot sn = w.getChunkAt(cx, cz).getChunkSnapshot(true, false, false);
+                  boolean nether = w.getEnvironment() == World.Environment.NETHER;
+                  int minY = w.getMinHeight();
+                  int[] out = new int[256];
+                  int[] hs = new int[256];
+                  for (int z = 0; z < 16; z++) {
+                      for (int x = 0; x < 16; x++) {
+                          int i = z * 16 + x;
+                          int y = sn.getHighestBlockYAt(x, z);
+                          if (nether) {
+                              y = Math.min(y, 64);
+                              while (y > minY && sn.getBlockType(x, y, z).isAir()) y--;
+                          }
+                          if (y < minY) { hs[i] = minY; continue; }
+                          Material m = sn.getBlockType(x, y, z);
+                          hs[i] = y;
+                          if (m.isAir()) continue;
+                          int rgb = sn.getBlockData(x, y, z).getMapColor().asRGB();
+                          int r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+                          if (m != Material.WATER) {
+                              int yn = z > 0 ? hs[(z - 1) * 16 + x] : y;
+                              double f = 1.0 + 0.07 * Math.max(-4, Math.min(4, y - yn));
+                              r = Math.max(0, Math.min(255, (int) (r * f)));
+                              g = Math.max(0, Math.min(255, (int) (g * f)));
+                              b = Math.max(0, Math.min(255, (int) (b * f)));
+                          }
+                          out[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                      }
+                  }
+                  map.put(k, out);
+              }
+
+              // ---------------------------------------------------------------- снимок
+
+              private static String safe(String world) {
+                  return world.replaceAll("[^A-Za-z0-9_.-]", "_");
+              }
+
+              /** Вызывать из главного потока. sender может быть null (авто-снимок). */
+              private void snapshot(CommandSender sender) {
+                  if (!busy.compareAndSet(false, true)) {
+                      if (sender != null) sender.sendMessage("§cУже идёт сохранение, подожди.");
+                      return;
+                  }
+                  final long ts = System.currentTimeMillis() / 1000L;
+                  StringBuilder times = new StringBuilder();
+                  for (World w : Bukkit.getWorlds()) {
+                      if (times.length() > 0) times.append(',');
+                      times.append(w.getName()).append('=').append(w.getTime());
+                  }
+                  StringBuilder pl = new StringBuilder();
+                  for (Player p : Bukkit.getOnlinePlayers()) {
+                      if (pl.length() > 0) pl.append(';');
+                      pl.append(p.getName()).append('|').append(p.getWorld().getName()).append('|')
+                              .append(p.getLocation().getBlockX()).append('|').append(p.getLocation().getBlockZ());
+                  }
+                  final String snapLine = ts + "\t" + times + "\t" + pl;
+                  if (sender != null) sender.sendMessage("§eСохраняю снимок карты...");
+                  Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                      int saved = 0;
+                      try {
+                          tilesDir.mkdirs();
+                          StringBuilder idx = new StringBuilder();
+                          for (Map.Entry<String, Map<Long, int[]>> we : maps.entrySet()) {
+                              String world = we.getKey();
+                              Set<Long> tiles = new HashSet<>();
+                              for (Long ck : we.getValue().keySet()) {
+                                  int cx = (int) (ck >> 32), cz = (int) (long) ck;
+                                  tiles.add(key(Math.floorDiv(cx, TILE_CHUNKS), Math.floorDiv(cz, TILE_CHUNKS)));
+                              }
+                              File wd = new File(tilesDir, safe(world));
+                              wd.mkdirs();
+                              for (Long tk : tiles) {
+                                  int tx = (int) (tk >> 32), tz = (int) (long) tk;
+                                  int[] img = composeTile(we.getValue(), tx, tz);
+                                  int h = Arrays.hashCode(img);
+                                  String hk = world + "|" + tx + "|" + tz;
+                                  Integer old = lastHash.get(hk);
+                                  if (old != null && old == h) continue;
+                                  Files.write(new File(wd, tx + "_" + tz + "_" + ts + ".png").toPath(), png(TILE_CHUNKS * 16, TILE_CHUNKS * 16, img));
+                                  lastHash.put(hk, h);
+                                  idx.append(world).append('\t').append(tx).append('\t').append(tz).append('\t').append(ts).append('\t').append(h).append('\n');
+                                  saved++;
+                              }
+                          }
+                          if (idx.length() > 0)
+                              Files.writeString(indexFile.toPath(), idx.toString(), StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                          Files.writeString(snapsFile.toPath(), snapLine + "\n", StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                      } catch (Throwable e) {
+                          plugin.getLogger().warning("Карта: ошибка сохранения снимка: " + e);
+                      } finally {
+                          busy.set(false);
+                      }
+                      final int fs = saved;
+                      if (sender != null) Bukkit.getScheduler().runTask(plugin, () ->
+                              sender.sendMessage("§aСнимок сохранён, новых/изменённых картинок: " + fs + ". Собрать сайт: /map arhv"));
+                  });
+              }
+
+              private int[] composeTile(Map<Long, int[]> map, int tx, int tz) {
+                  int size = TILE_CHUNKS * 16;
+                  int[] img = new int[size * size];
+                  for (int cx = 0; cx < TILE_CHUNKS; cx++) {
+                      for (int cz = 0; cz < TILE_CHUNKS; cz++) {
+                          int[] d = map.get(key(tx * TILE_CHUNKS + cx, tz * TILE_CHUNKS + cz));
+                          if (d == null) continue;
+                          for (int r = 0; r < 16; r++)
+                              System.arraycopy(d, r * 16, img, (cz * 16 + r) * size + cx * 16, 16);
+                      }
+                  }
+                  return img;
+              }
+
+              private void primeHashes() {
+                  try {
+                      if (!indexFile.exists()) return;
+                      for (String line : Files.readAllLines(indexFile.toPath(), StandardCharsets.UTF_8)) {
+                          String[] a = line.split("\t");
+                          if (a.length == 5) lastHash.put(a[0] + "|" + a[1] + "|" + a[2], Integer.parseInt(a[4]));
+                      }
+                  } catch (Throwable e) {
+                      plugin.getLogger().warning("Карта: не удалось прочитать индекс: " + e);
+                  }
+              }
+
+              // ---------------------------------------------------------------- сборка сайта
+
+              private void buildSite(CommandSender sender) {
+                  if (!busy.compareAndSet(false, true)) {
+                      sender.sendMessage("§cУже идёт работа, подожди.");
+                      return;
+                  }
+                  sender.sendMessage("§eСобираю сайт и zip...");
+                  Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                      String msg;
+                      try {
+                          siteDir.mkdirs();
+                          Files.writeString(new File(siteDir, "data.js").toPath(), buildData(), StandardCharsets.UTF_8);
+                          Files.writeString(new File(siteDir, "index.html").toPath(), PAGE, StandardCharsets.UTF_8);
+                          zipSite();
+                          msg = "§aГотово! Сайт: " + new File(siteDir, "index.html").getPath()
+                                  + "  Архив: " + zipFile.getPath() + " (" + (zipFile.length() / 1024) + " КБ). Скачай zip, распакуй и открой index.html.";
+                      } catch (Throwable e) {
+                          msg = "§cНе удалось собрать сайт: " + e;
+                      } finally {
+                          busy.set(false);
+                      }
+                      final String m = msg;
+                      Bukkit.getScheduler().runTask(plugin, () -> sender.sendMessage(m));
+                  });
+              }
+
+              private String buildData() throws java.io.IOException {
+                  Map<String, Map<String, List<Long>>> worlds = new LinkedHashMap<>();
+                  if (indexFile.exists()) {
+                      for (String line : Files.readAllLines(indexFile.toPath(), StandardCharsets.UTF_8)) {
+                          String[] a = line.split("\t");
+                          if (a.length != 5) continue;
+                          worlds.computeIfAbsent(a[0], k -> new LinkedHashMap<>())
+                                  .computeIfAbsent(a[1] + "_" + a[2], k -> new ArrayList<>()).add(Long.parseLong(a[3]));
+                      }
+                  }
+                  StringBuilder js = new StringBuilder("var DATA={worlds:{");
+                  boolean fw = true;
+                  for (Map.Entry<String, Map<String, List<Long>>> we : worlds.entrySet()) {
+                      if (!fw) js.append(',');
+                      fw = false;
+                      js.append('"').append(esc(we.getKey())).append("\":{\"safe\":\"").append(safe(we.getKey())).append("\",\"tiles\":{");
+                      boolean ft = true;
+                      for (Map.Entry<String, List<Long>> te : we.getValue().entrySet()) {
+                          if (!ft) js.append(',');
+                          ft = false;
+                          List<Long> l = te.getValue();
+                          Collections.sort(l);
+                          js.append('"').append(te.getKey()).append("\":").append(l);
+                      }
+                      js.append("}}");
+                  }
+                  js.append("},snaps:[");
+                  boolean fs = true;
+                  if (snapsFile.exists()) {
+                      for (String line : Files.readAllLines(snapsFile.toPath(), StandardCharsets.UTF_8)) {
+                          String[] a = line.split("\t", -1);
+                          if (a.length < 3) continue;
+                          if (!fs) js.append(',');
+                          fs = false;
+                          js.append("{\"t\":").append(a[0]).append(",\"w\":{");
+                          boolean f1 = true;
+                          for (String t : a[1].split(",")) {
+                              int eq = t.lastIndexOf('=');
+                              if (eq < 0) continue;
+                              if (!f1) js.append(',');
+                              f1 = false;
+                              js.append('"').append(esc(t.substring(0, eq))).append("\":").append(t.substring(eq + 1));
+                          }
+                          js.append("},\"p\":[");
+                          boolean f2 = true;
+                          for (String p : a[2].split(";")) {
+                              String[] q = p.split("\\|");
+                              if (q.length != 4) continue;
+                              if (!f2) js.append(',');
+                              f2 = false;
+                              js.append("[\"").append(esc(q[0])).append("\",\"").append(esc(q[1])).append("\",").append(q[2]).append(',').append(q[3]).append(']');
+                          }
+                          js.append("]}");
+                      }
+                  }
+                  js.append("]};\n");
+                  return js.toString();
+              }
+
+              private static String esc(String s) {
+                  return s.replace("\\", "\\\\").replace("\"", "\\\"");
+              }
+
+              private void zipSite() throws java.io.IOException {
+                  Path root = siteDir.toPath();
+                  try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(zipFile)); Stream<Path> s = Files.walk(root)) {
+                      z.setLevel(1);
+                      for (Path p : (Iterable<Path>) s::iterator) {
+                          if (!Files.isRegularFile(p)) continue;
+                          z.putNextEntry(new ZipEntry(root.relativize(p).toString().replace('\\', '/')));
+                          Files.copy(p, z);
+                          z.closeEntry();
+                      }
+                  }
+              }
+
+              // ---------------------------------------------------------------- PNG без зависимостей
+
+              private static byte[] png(int w, int h, int[] argb) {
+                  byte[] raw = new byte[h * (w * 4 + 1)];
+                  int p = 0;
+                  for (int y = 0; y < h; y++) {
+                      raw[p++] = 0;
+                      for (int x = 0; x < w; x++) {
+                          int c = argb[y * w + x];
+                          raw[p++] = (byte) (c >> 16);
+                          raw[p++] = (byte) (c >> 8);
+                          raw[p++] = (byte) c;
+                          raw[p++] = (byte) (c >>> 24);
+                      }
+                  }
+                  Deflater d = new Deflater(6);
+                  d.setInput(raw);
+                  d.finish();
+                  ByteArrayOutputStream z = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  while (!d.finished()) z.write(buf, 0, d.deflate(buf));
+                  d.end();
+                  try {
+                      ByteArrayOutputStream o = new ByteArrayOutputStream();
+                      o.write(new byte[]{(byte) 137, 80, 78, 71, 13, 10, 26, 10});
+                      ByteArrayOutputStream ih = new ByteArrayOutputStream();
+                      DataOutputStream di = new DataOutputStream(ih);
+                      di.writeInt(w);
+                      di.writeInt(h);
+                      di.write(new byte[]{8, 6, 0, 0, 0});
+                      chunk(o, "IHDR", ih.toByteArray());
+                      chunk(o, "IDAT", z.toByteArray());
+                      chunk(o, "IEND", new byte[0]);
+                      return o.toByteArray();
+                  } catch (java.io.IOException e) {
+                      return new byte[0];
+                  }
+              }
+
+              private static void chunk(ByteArrayOutputStream o, String type, byte[] data) throws java.io.IOException {
+                  DataOutputStream d = new DataOutputStream(o);
+                  d.writeInt(data.length);
+                  byte[] t = type.getBytes(StandardCharsets.US_ASCII);
+                  d.write(t);
+                  d.write(data);
+                  CRC32 crc = new CRC32();
+                  crc.update(t);
+                  crc.update(data);
+                  d.writeInt((int) crc.getValue());
+              }
+
+              // ---------------------------------------------------------------- кэш чанков на диске
+
+              private File cacheFile(String world) {
+                  return new File(plugin.getDataFolder(), "mapcache-" + safe(world) + ".bin");
+              }
+
+              private void saveAll() {
+                  for (Map.Entry<String, Map<Long, int[]>> e : maps.entrySet()) {
+                      try {
+                          plugin.getDataFolder().mkdirs();
+                          try (DataOutputStream o = new DataOutputStream(new GZIPOutputStream(new FileOutputStream(cacheFile(e.getKey()))))) {
+                              Map<Long, int[]> m = e.getValue();
+                              o.writeInt(m.size());
+                              for (Map.Entry<Long, int[]> c : m.entrySet()) {
+                                  o.writeInt((int) (c.getKey() >> 32));
+                                  o.writeInt((int) (long) c.getKey());
+                                  for (int v : c.getValue()) o.writeInt(v);
+                              }
+                          }
+                      } catch (Throwable ex) {
+                          plugin.getLogger().warning("Карта: не удалось сохранить кэш " + e.getKey() + ": " + ex);
+                      }
+                  }
+              }
+
+              private void loadCache(String world) {
+                  File f = cacheFile(world);
+                  if (!f.exists()) return;
+                  try (DataInputStream in = new DataInputStream(new GZIPInputStream(new FileInputStream(f)))) {
+                      int n = in.readInt();
+                      Map<Long, int[]> m = maps.computeIfAbsent(world, w -> new ConcurrentHashMap<>());
+                      for (int i = 0; i < n && i < maxChunks; i++) {
+                          int x = in.readInt(), z = in.readInt();
+                          int[] d = new int[256];
+                          for (int j = 0; j < 256; j++) d[j] = in.readInt();
+                          m.put(key(x, z), d);
+                      }
+                  } catch (Throwable e) {
+                      plugin.getLogger().warning("Карта: не удалось прочитать кэш " + world + ": " + e);
+                  }
+              }
+
+              // ---------------------------------------------------------------- страница сайта
+
+              private static final String PAGE = """
+          <!DOCTYPE html>
+          <html lang="ru"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+          <title>Архив карты мира</title>
+          <style>
+          html,body{margin:0;height:100%;background:#10131a;color:#e6e6e6;font:14px sans-serif;overflow:hidden}
+          #bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 8px;background:#181c26}
+          select,button{background:#262c3a;color:#e6e6e6;border:1px solid #3a4256;border-radius:6px;padding:5px 9px;font:inherit}
+          #c{display:block;width:100%;touch-action:none}
+          #sl{flex:1;min-width:140px}
+          #info{padding:4px 8px;background:#181c26;font-size:13px;color:#aab}
+          </style></head><body>
+          <div id="bar">
+          <select id="w"></select>
+          <button id="zi">+</button><button id="zo">-</button>
+          <button id="pp">Играть</button>
+          <input type="range" id="sl" min="0" max="0" value="0">
+          <span id="dt"></span>
+          </div>
+          <div id="info"><span id="co"></span></div>
+          <canvas id="c"></canvas>
+          <script src="data.js"></script>
+          <script>
+          var cv=document.getElementById('c'),ctx=cv.getContext('2d'),dpr=window.devicePixelRatio||1,W=0,H=0;
+          var world=null,mx=0,mz=0,sc=1,si=0,imgs={},timer=null;
+          var snaps=DATA.snaps;
+          function resize(){var top=cv.getBoundingClientRect().top;W=window.innerWidth;H=window.innerHeight-top;cv.style.height=H+'px';cv.width=W*dpr;cv.height=H*dpr;ctx.setTransform(dpr,0,0,dpr,0,0);draw()}
+          function tsFor(list,T){var r=0;for(var i=0;i<list.length;i++){if(list[i]<=T)r=list[i];else break}return r}
+          function img(u){var o=imgs[u];if(o)return o.ok?o.im:null;o=imgs[u]={ok:false,im:new Image()};o.im.onload=function(){o.ok=true;draw()};o.im.src=u;return null}
+          function curT(){return snaps.length?snaps[si].t:2000000000}
+          function draw(){
+          if(!world||!W)return;
+          ctx.fillStyle='#10131a';ctx.fillRect(0,0,W,H);
+          var x0=mx-W/2/sc,x1=mx+W/2/sc,z0=mz-H/2/sc,z1=mz+H/2/sc,Wd=DATA.worlds[world],T=curT();
+          ctx.imageSmoothingEnabled=sc<1;
+          for(var tx=Math.floor(x0/128);tx<=Math.floor(x1/128);tx++)
+          for(var tz=Math.floor(z0/128);tz<=Math.floor(z1/128);tz++){
+          var k=tx+'_'+tz,l=Wd.tiles[k];if(!l)continue;
+          var ts=tsFor(l,T);if(!ts)continue;
+          var im=img('tiles/'+Wd.safe+'/'+k+'_'+ts+'.png');
+          if(im)ctx.drawImage(im,(tx*128-x0)*sc,(tz*128-z0)*sc,128*sc,128*sc)}
+          ctx.font='12px sans-serif';
+          if(snaps.length)snaps[si].p.forEach(function(p){
+          if(p[1]!==world)return;
+          var x=(p[2]-x0)*sc,y=(p[3]-z0)*sc;
+          ctx.fillStyle='#ff4040';ctx.strokeStyle='#fff';ctx.lineWidth=1.5;
+          ctx.beginPath();ctx.arc(x,y,5,0,7);ctx.fill();ctx.stroke();
+          ctx.fillStyle='#fff';ctx.fillText(p[0],x+8,y+4)});
+          document.getElementById('co').textContent='X '+Math.round(mx)+'  Z '+Math.round(mz);
+          }
+          function setSnap(i){si=i;document.getElementById('sl').value=i;
+          document.getElementById('dt').textContent=snaps.length?new Date(snaps[i].t*1000).toLocaleString('ru-RU')+'  ('+(i+1)+'/'+snaps.length+')':'нет снимков';draw()}
+          function center(){var Wd=DATA.worlds[world],a=1e9,b=-1e9,c=1e9,d=-1e9;
+          for(var k in Wd.tiles){var p=k.split('_'),x=+p[0],z=+p[1];a=Math.min(a,x);b=Math.max(b,x);c=Math.min(c,z);d=Math.max(d,z)}
+          if(a<=b){mx=(a+b+1)*64;mz=(c+d+1)*64;var span=Math.max((b-a+1)*128,(d-c+1)*128);sc=Math.max(0.2,Math.min(2,Math.min(W,H)/span))}}
+          var names=Object.keys(DATA.worlds),sel=document.getElementById('w');
+          names.forEach(function(n){var o=document.createElement('option');o.value=o.textContent=n;sel.appendChild(o)});
+          if(names.length)world=names[0];
+          sel.onchange=function(){world=this.value;center();draw()};
+          var sl=document.getElementById('sl');sl.max=Math.max(0,snaps.length-1);
+          sl.oninput=function(){setSnap(+this.value)};
+          document.getElementById('pp').onclick=function(){
+          if(timer){clearInterval(timer);timer=null;this.textContent='Играть';return}
+          this.textContent='Стоп';if(si>=snaps.length-1)setSnap(0);
+          var b=this;timer=setInterval(function(){if(si>=snaps.length-1){clearInterval(timer);timer=null;b.textContent='Играть';return}setSnap(si+1)},700)};
+          function zoom(f){sc=Math.min(8,Math.max(0.2,sc*f));draw()}
+          document.getElementById('zi').onclick=function(){zoom(1.4)};
+          document.getElementById('zo').onclick=function(){zoom(1/1.4)};
+          cv.addEventListener('wheel',function(e){e.preventDefault();zoom(e.deltaY<0?1.15:1/1.15)},{passive:false});
+          var ptr={},lastD=0;
+          cv.addEventListener('pointerdown',function(e){cv.setPointerCapture(e.pointerId);ptr[e.pointerId]={x:e.clientX,y:e.clientY};lastD=0});
+          cv.addEventListener('pointermove',function(e){
+          var p=ptr[e.pointerId];if(!p)return;var ids=Object.keys(ptr);
+          if(ids.length===1){mx-=(e.clientX-p.x)/sc;mz-=(e.clientY-p.y)/sc;p.x=e.clientX;p.y=e.clientY;draw()}
+          else if(ids.length===2){p.x=e.clientX;p.y=e.clientY;var a=ptr[ids[0]],b=ptr[ids[1]],d=Math.hypot(a.x-b.x,a.y-b.y);if(lastD)zoom(d/lastD);lastD=d}});
+          function up(e){delete ptr[e.pointerId];lastD=0}
+          cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
+          window.addEventListener('resize',resize);
+          resize();
+          if(world)center();
+          setSnap(Math.max(0,snaps.length-1));
+          </script></body></html>
+          """;
+          }
+          END_OF_FILE_1
+          cat > patch_decay.py <<'END_OF_FILE_2'
+          import re, os, sys, shutil, glob
+
+          root = "EndAuth"
+          src = os.path.join(root, "src/main/java")
+          main = None
+          for p in glob.glob(src + "/**/*.java", recursive=True):
+              t = open(p, encoding="utf-8").read()
+              if re.search(r"extends\s+JavaPlugin", t):
+                  main = p
+                  break
+          if not main:
+              sys.exit("main class not found")
+
+          t = open(main, encoding="utf-8").read()
+          if "new Decay(" in t:
+              print("already patched"); sys.exit(0)
+
+          pkg = re.search(r"^package\s+([\w.]+);", t, re.M).group(1)
+          for fn in ("Decay.java", "MapArchive.java"):
+              d = open(fn, encoding="utf-8").read()
+              d = re.sub(r"^package\s+[\w.]+;", "package %s;" % pkg, d, count=1, flags=re.M)
+              open(os.path.join(os.path.dirname(main), fn), "w", encoding="utf-8").write(d)
+
+          reg = ('\n        Decay decayCmd__ = new Decay(this);'
+                 '\n        getCommand("decay").setExecutor(decayCmd__);'
+                 '\n        getCommand("decay").setTabCompleter(decayCmd__);'
+                 '\n        MapArchive mapArchive__ = new MapArchive(this);'
+                 '\n        getCommand("map").setExecutor(mapArchive__);'
+                 '\n        getCommand("map").setTabCompleter(mapArchive__);'
+                 '\n        mapArchive__.start();')
+          t2, n = re.subn(r"(void\s+onEnable\s*\(\s*\)\s*\{)", lambda m: m.group(1) + reg, t, count=1)
+          if n == 0:
+              sys.exit("onEnable not found")
+          open(main, "w", encoding="utf-8").write(t2)
+
+          yml = os.path.join(root, "src/main/resources/plugin.yml")
+          y = open(yml, encoding="utf-8").read()
+          block = "  decay:\n    description: Decay spawn\n    usage: /decay <start|clear>\n  map:\n    description: Map archive\n    usage: /map <snap|arhv|info>\n"
+          if re.search(r"^commands:\s*$", y, re.M):
+              y = re.sub(r"^(commands:[ \t]*\n)", lambda m: m.group(1) + block, y, count=1, flags=re.M)
+          else:
+              y = y.rstrip("\n") + "\n\ncommands:\n" + block
+          open(yml, "w", encoding="utf-8").write(y)
+          print("patched", main, "pkg", pkg)
+          END_OF_FILE_2
+          python3 patch_decay.py
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+          cache-dependency-path: EndAuth/pom.xml
+
+      - name: Build
+        working-directory: EndAuth
+        run: mvn -B -ntp clean package
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EndAuth-with-map
+          path: EndAuth/target/EndAuth.jar
+          if-no-files-found: error
