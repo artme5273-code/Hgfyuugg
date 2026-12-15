@@ -24,7 +24,7 @@ jobs:
 
             <groupId>jebcape</groupId>
             <artifactId>JebCape</artifactId>
-            <version>1.1</version>
+            <version>1.2</version>
             <packaging>jar</packaging>
 
             <properties>
@@ -37,9 +37,19 @@ jobs:
                 <id>papermc</id>
                 <url>https://repo.papermc.io/repository/maven-public/</url>
               </repository>
+              <repository>
+                <id>codemc</id>
+                <url>https://repo.codemc.org/repository/maven-public/</url>
+              </repository>
             </repositories>
 
             <dependencies>
+              <dependency>
+                <groupId>net.skinsrestorer</groupId>
+                <artifactId>skinsrestorer-api</artifactId>
+                <version>15.12.6</version>
+                <scope>provided</scope>
+              </dependency>
               <dependency>
                 <groupId>io.papermc.paper</groupId>
                 <artifactId>paper-api</artifactId>
@@ -66,6 +76,7 @@ jobs:
           main: jebcape.JebCapePlugin
           api-version: '26.3'
           description: Cape of jeb_ for a few chosen operators, own skin stays.
+          softdepend: [SkinsRestorer]
           commands:
             jebcape:
               description: Manage jeb_ cape (operators only, max 4 holders)
@@ -123,6 +134,7 @@ jobs:
 
               private final Set<UUID> holders = ConcurrentHashMap.newKeySet();
               private volatile String capeUrl;
+              private volatile boolean srPresent;
 
               @Override
               public void onEnable() {
@@ -133,6 +145,15 @@ jobs:
                       }
                   }
                   getServer().getPluginManager().registerEvents(this, this);
+                  if (getServer().getPluginManager().getPlugin("SkinsRestorer") != null) {
+                      try {
+                          SrBridge.register(this);
+                          srPresent = true;
+                          getLogger().info("SkinsRestorer найден: плащ применяется через него.");
+                      } catch (Throwable t) {
+                          getLogger().warning("Не удалось подключиться к SkinsRestorer: " + t);
+                      }
+                  }
                   var cmd = getCommand("jebcape");
                   if (cmd != null) {
                       cmd.setExecutor(this);
@@ -152,8 +173,9 @@ jobs:
               public void onJoin(PlayerJoinEvent event) {
                   Player player = event.getPlayer();
                   if (!holders.contains(player.getUniqueId())) return;
-                  // Даём SkinsRestorer поставить скин, потом ставим плащ. Второй раз на всякий случай.
+                  // Даём SkinsRestorer поставить скин, потом ставим плащ. Повторяем несколько раз на всякий случай.
                   Bukkit.getScheduler().runTaskLater(this, () -> applyCape(player), 40L);
+                  Bukkit.getScheduler().runTaskLater(this, () -> applyCape(player), 100L);
                   Bukkit.getScheduler().runTaskLater(this, () -> applyCape(player), 200L);
               }
 
@@ -302,35 +324,75 @@ jobs:
               private void setCape(Player player, String url) {
                   try {
                       PlayerProfile profile = player.getPlayerProfile();
-
-                      JsonObject root = new JsonObject();
+                      String current = null;
                       for (ProfileProperty prop : profile.getProperties()) {
                           if (prop.getName().equals("textures")) {
-                              root = JsonParser.parseString(new String(
-                                      Base64.getDecoder().decode(prop.getValue()),
-                                      StandardCharsets.UTF_8)).getAsJsonObject();
+                              current = prop.getValue();
                               break;
                           }
                       }
-                      JsonObject textures = root.has("textures")
-                              ? root.getAsJsonObject("textures") : new JsonObject();
+                      String value = mergeCape(current, url);
 
-                      if (url != null) {
-                          JsonObject cape = new JsonObject();
-                          cape.addProperty("url", url);
-                          textures.add("CAPE", cape);
-                      } else {
-                          textures.remove("CAPE");
-                      }
-                      root.add("textures", textures);
-
-                      String value = Base64.getEncoder().encodeToString(
-                              root.toString().getBytes(StandardCharsets.UTF_8));
+                      // 1) Всегда пишем текстуры прямо в серверный профиль игрока:
+                      //    именно его сервер отдаёт всем остальным игрокам.
                       profile.setProperty(new ProfileProperty("textures", value));
                       player.setPlayerProfile(profile);
+
+                      // 2) SkinsRestorer тоже в курсе (чтобы не перезаписал плащ своим скином).
+                      if (srPresent) SrBridge.apply(player, value);
+
+                      // 3) Принудительно пересылаем профиль ВСЕМ остальным игрокам.
+                      refreshForViewers(player);
                   } catch (Exception e) {
                       getLogger().warning("Не удалось изменить плащ игроку " + player.getName() + ": " + e);
                   }
+              }
+
+              /** Берёт значение textures (base64) и возвращает новое с плащом url (или без плаща, если url == null). */
+              String mergeCape(String currentValue, String url) {
+                  JsonObject root = new JsonObject();
+                  if (currentValue != null && !currentValue.isEmpty()) {
+                      root = JsonParser.parseString(new String(
+                              Base64.getDecoder().decode(currentValue), StandardCharsets.UTF_8)).getAsJsonObject();
+                  }
+                  JsonObject textures = root.has("textures")
+                          ? root.getAsJsonObject("textures") : new JsonObject();
+
+                  if (url != null) {
+                      JsonObject cape = new JsonObject();
+                      cape.addProperty("url", url);
+                      textures.add("CAPE", cape);
+                  } else {
+                      textures.remove("CAPE");
+                  }
+                  root.add("textures", textures);
+                  return Base64.getEncoder().encodeToString(root.toString().getBytes(StandardCharsets.UTF_8));
+              }
+
+              /** Ссылка на плащ для этого игрока или null, если плащ ему не положен. */
+              String capeFor(Player player) {
+                  if (player == null || !player.isOp() || !holders.contains(player.getUniqueId())) return null;
+                  return capeUrl;
+              }
+
+              /**
+               * Заставляет ВСЕХ остальных игроков заново получить профиль target, чтобы они увидели новый плащ.
+               * Скрываем игрока, ждём, пока клиенты его удалят, и показываем снова уже с новым профилем.
+               */
+              private void refreshForViewers(Player target) {
+                  // Небольшая задержка, чтобы SkinsRestorer успел закончить свою работу.
+                  Bukkit.getScheduler().runTaskLater(this, () -> {
+                      if (!target.isOnline()) return;
+                      for (Player viewer : Bukkit.getOnlinePlayers()) {
+                          if (!viewer.equals(target)) viewer.hidePlayer(this, target);
+                      }
+                      Bukkit.getScheduler().runTaskLater(this, () -> {
+                          if (!target.isOnline()) return;
+                          for (Player viewer : Bukkit.getOnlinePlayers()) {
+                              if (!viewer.equals(target)) viewer.showPlayer(this, target);
+                          }
+                      }, 10L);
+                  }, 5L);
               }
 
               /** Блокирующий запрос, вызывать только из async. */
@@ -378,6 +440,54 @@ jobs:
                           HttpResponse.BodyHandlers.ofString());
                   if (res.statusCode() != 200) return null;
                   return JsonParser.parseString(res.body()).getAsJsonObject();
+              }
+          }
+          EOF
+
+          cat > JebCape/src/main/java/jebcape/SrBridge.java <<'EOF'
+          package jebcape;
+
+          import net.skinsrestorer.api.SkinsRestorer;
+          import net.skinsrestorer.api.SkinsRestorerProvider;
+          import net.skinsrestorer.api.event.SkinApplyEvent;
+          import net.skinsrestorer.api.property.SkinProperty;
+          import org.bukkit.entity.Player;
+
+          /** Всё, что касается SkinsRestorer. Загружается только если он установлен. */
+          final class SrBridge {
+
+              private SrBridge() {
+              }
+
+              /** Применяет textures-значение игроку через SkinsRestorer. false = не получилось. */
+              static boolean apply(Player player, String value) {
+                  try {
+                      SkinsRestorer api = SkinsRestorerProvider.get();
+                      api.getSkinApplier(Player.class).applySkin(player, SkinProperty.of(value, ""));
+                      return true;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+
+              /** Когда SkinsRestorer ставит скин держателю плаща, он сразу получает и плащ. */
+              static void register(JebCapePlugin plugin) {
+                  SkinsRestorer api = SkinsRestorerProvider.get();
+                  api.getEventBus().subscribe(plugin, SkinApplyEvent.class, event -> {
+                      try {
+                          Player player = event.getPlayer(Player.class);
+                          String url = plugin.capeFor(player);
+                          if (url == null) return;
+
+                          SkinProperty prop = event.getProperty();
+                          String merged = plugin.mergeCape(prop.getValue(), url);
+                          if (!merged.equals(prop.getValue())) {
+                              event.setProperty(SkinProperty.of(merged, ""));
+                          }
+                      } catch (Throwable t) {
+                          plugin.getLogger().warning("SkinApplyEvent: " + t);
+                      }
+                  });
               }
           }
           EOF
