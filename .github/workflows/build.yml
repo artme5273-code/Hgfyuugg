@@ -71,6 +71,8 @@ jobs:
           cat > JebCape/src/main/java/jebcape/JebCapePlugin.java <<'EOF'
           package jebcape;
 
+          import com.destroystokyo.paper.profile.PlayerProfile;
+          import com.destroystokyo.paper.profile.ProfileProperty;
           import com.google.gson.JsonObject;
           import com.google.gson.JsonParser;
           import org.bukkit.Bukkit;
@@ -79,11 +81,8 @@ jobs:
           import org.bukkit.event.Listener;
           import org.bukkit.event.player.PlayerJoinEvent;
           import org.bukkit.plugin.java.JavaPlugin;
-          import org.bukkit.profile.PlayerProfile;
-          import org.bukkit.profile.PlayerTextures;
 
           import java.net.URI;
-          import java.net.URL;
           import java.net.http.HttpClient;
           import java.net.http.HttpRequest;
           import java.net.http.HttpResponse;
@@ -133,9 +132,27 @@ jobs:
 
                   try {
                       PlayerProfile profile = player.getPlayerProfile();
-                      PlayerTextures textures = profile.getTextures();
-                      textures.setCape(new URL(capeUrl));
-                      profile.setTextures(textures);
+
+                      // Берём уже стоящие текстуры (скин от SkinsRestorer) и меняем в них только плащ
+                      JsonObject root = new JsonObject();
+                      for (ProfileProperty prop : profile.getProperties()) {
+                          if (prop.getName().equals("textures")) {
+                              root = JsonParser.parseString(new String(
+                                      Base64.getDecoder().decode(prop.getValue()),
+                                      StandardCharsets.UTF_8)).getAsJsonObject();
+                              break;
+                          }
+                      }
+                      JsonObject textures = root.has("textures")
+                              ? root.getAsJsonObject("textures") : new JsonObject();
+                      JsonObject cape = new JsonObject();
+                      cape.addProperty("url", capeUrl);
+                      textures.add("CAPE", cape);
+                      root.add("textures", textures);
+
+                      String value = Base64.getEncoder().encodeToString(
+                              root.toString().getBytes(StandardCharsets.UTF_8));
+                      profile.setProperty(new ProfileProperty("textures", value));
                       player.setPlayerProfile(profile);
                   } catch (Exception e) {
                       getLogger().warning("Не удалось поставить плащ игроку " + player.getName() + ": " + e);
