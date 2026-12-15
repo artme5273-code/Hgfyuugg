@@ -1,0 +1,207 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the plugin sources
+        run: |
+          mkdir -p JebCape/src/main/java/jebcape JebCape/src/main/resources
+
+          cat > JebCape/pom.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+
+            <groupId>jebcape</groupId>
+            <artifactId>JebCape</artifactId>
+            <version>1.0</version>
+            <packaging>jar</packaging>
+
+            <properties>
+              <maven.compiler.release>25</maven.compiler.release>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+
+            <repositories>
+              <repository>
+                <id>papermc</id>
+                <url>https://repo.papermc.io/repository/maven-public/</url>
+              </repository>
+            </repositories>
+
+            <dependencies>
+              <dependency>
+                <groupId>io.papermc.paper</groupId>
+                <artifactId>paper-api</artifactId>
+                <version>26.3.build.258-stable</version>
+                <scope>provided</scope>
+              </dependency>
+            </dependencies>
+
+            <build>
+              <finalName>JebCape</finalName>
+              <resources>
+                <resource>
+                  <directory>src/main/resources</directory>
+                  <filtering>true</filtering>
+                </resource>
+              </resources>
+            </build>
+          </project>
+          EOF
+
+          cat > JebCape/src/main/resources/plugin.yml <<'EOF'
+          name: JebCape
+          version: '${project.version}'
+          main: jebcape.JebCapePlugin
+          api-version: '26.3'
+          description: Gives every player jeb_'s cape and keeps their own skin.
+          EOF
+
+          cat > JebCape/src/main/java/jebcape/JebCapePlugin.java <<'EOF'
+          package jebcape;
+
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import org.bukkit.Bukkit;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.player.PlayerJoinEvent;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.profile.PlayerProfile;
+          import org.bukkit.profile.PlayerTextures;
+
+          import java.net.URI;
+          import java.net.URL;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpResponse;
+          import java.nio.charset.StandardCharsets;
+          import java.time.Duration;
+          import java.util.Base64;
+
+          /**
+           * Подменяет плащ игрока на плащ jeb_. Скин не трогает: берёт профиль игрока
+           * как есть (в том числе скин от SkinsRestorer) и меняет в нём только плащ.
+           */
+          public class JebCapePlugin extends JavaPlugin implements Listener {
+
+              private static final String CAPE_OWNER = "jeb_";
+
+              private final HttpClient http = HttpClient.newBuilder()
+                      .connectTimeout(Duration.ofSeconds(5)).build();
+
+              private volatile String capeUrl;
+
+              @Override
+              public void onEnable() {
+                  getServer().getPluginManager().registerEvents(this, this);
+                  Bukkit.getScheduler().runTaskAsynchronously(this, this::loadCape);
+              }
+
+              @EventHandler
+              public void onJoin(PlayerJoinEvent event) {
+                  Player player = event.getPlayer();
+                  // Даём SkinsRestorer поставить скин, потом ставим плащ. Второй раз на всякий случай.
+                  Bukkit.getScheduler().runTaskLater(this, () -> applyCape(player), 40L);
+                  Bukkit.getScheduler().runTaskLater(this, () -> applyCape(player), 200L);
+              }
+
+              private void applyCape(Player player) {
+                  if (!player.isOnline()) return;
+
+                  if (capeUrl == null) {
+                      Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                          loadCape();
+                          if (capeUrl != null) {
+                              Bukkit.getScheduler().runTask(this, () -> applyCape(player));
+                          }
+                      });
+                      return;
+                  }
+
+                  try {
+                      PlayerProfile profile = player.getPlayerProfile();
+                      PlayerTextures textures = profile.getTextures();
+                      textures.setCape(new URL(capeUrl));
+                      profile.setTextures(textures);
+                      player.setPlayerProfile(profile);
+                  } catch (Exception e) {
+                      getLogger().warning("Не удалось поставить плащ игроку " + player.getName() + ": " + e);
+                  }
+              }
+
+              /** Блокирующий запрос, вызывать только из async. */
+              private void loadCape() {
+                  try {
+                      JsonObject idObj = getJson("https://api.mojang.com/users/profiles/minecraft/" + CAPE_OWNER);
+                      if (idObj == null) {
+                          getLogger().warning("Не нашёл аккаунт " + CAPE_OWNER);
+                          return;
+                      }
+                      String id = idObj.get("id").getAsString();
+
+                      JsonObject profile = getJson("https://sessionserver.mojang.com/session/minecraft/profile/" + id);
+                      if (profile == null) {
+                          getLogger().warning("Не удалось получить профиль " + CAPE_OWNER);
+                          return;
+                      }
+
+                      for (var el : profile.getAsJsonArray("properties")) {
+                          JsonObject prop = el.getAsJsonObject();
+                          if (!"textures".equals(prop.get("name").getAsString())) continue;
+
+                          String json = new String(
+                                  Base64.getDecoder().decode(prop.get("value").getAsString()),
+                                  StandardCharsets.UTF_8);
+                          JsonObject textures = JsonParser.parseString(json)
+                                  .getAsJsonObject().getAsJsonObject("textures");
+
+                          if (textures.has("CAPE")) {
+                              capeUrl = textures.getAsJsonObject("CAPE").get("url").getAsString();
+                              getLogger().info("Плащ " + CAPE_OWNER + " загружен.");
+                          } else {
+                              getLogger().warning("У " + CAPE_OWNER + " сейчас нет плаща.");
+                          }
+                          return;
+                      }
+                  } catch (Exception e) {
+                      getLogger().warning("Ошибка загрузки плаща: " + e);
+                  }
+              }
+
+              private JsonObject getJson(String url) throws Exception {
+                  HttpResponse<String> res = http.send(
+                          HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(8)).GET().build(),
+                          HttpResponse.BodyHandlers.ofString());
+                  if (res.statusCode() != 200) return null;
+                  return JsonParser.parseString(res.body()).getAsJsonObject();
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Build
+        working-directory: JebCape
+        run: mvn -B -ntp clean package
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JebCape
+          path: JebCape/target/JebCape.jar
+          if-no-files-found: error
