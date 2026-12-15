@@ -24,7 +24,7 @@ jobs:
 
             <groupId>jebcape</groupId>
             <artifactId>JebCape</artifactId>
-            <version>1.0</version>
+            <version>1.1</version>
             <packaging>jar</packaging>
 
             <properties>
@@ -65,7 +65,11 @@ jobs:
           version: '${project.version}'
           main: jebcape.JebCapePlugin
           api-version: '26.3'
-          description: Gives every player jeb_'s cape and keeps their own skin.
+          description: Cape of jeb_ for a few chosen operators, own skin stays.
+          commands:
+            jebcape:
+              description: Manage jeb_ cape (operators only, max 4 holders)
+              usage: /jebcape <take|give|remove|list> [player]
           EOF
 
           cat > JebCape/src/main/java/jebcape/JebCapePlugin.java <<'EOF'
@@ -75,7 +79,12 @@ jobs:
           import com.destroystokyo.paper.profile.ProfileProperty;
           import com.google.gson.JsonObject;
           import com.google.gson.JsonParser;
+          import net.kyori.adventure.text.Component;
           import org.bukkit.Bukkit;
+          import org.bukkit.OfflinePlayer;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabExecutor;
           import org.bukkit.entity.Player;
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.Listener;
@@ -88,37 +97,190 @@ jobs:
           import java.net.http.HttpResponse;
           import java.nio.charset.StandardCharsets;
           import java.time.Duration;
+          import java.util.ArrayList;
           import java.util.Base64;
+          import java.util.List;
+          import java.util.Set;
+          import java.util.UUID;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.stream.Collectors;
 
           /**
-           * Подменяет плащ игрока на плащ jeb_. Скин не трогает: берёт профиль игрока
-           * как есть (в том числе скин от SkinsRestorer) и меняет в нём только плащ.
+           * Плащ jeb_ для нескольких операторов (максимум 4). Скин игрока не трогается.
+           *
+           * /jebcape take          - взять плащ себе
+           * /jebcape give <ник>    - выдать плащ оператору (онлайн)
+           * /jebcape remove [ник]  - снять плащ с себя или с указанного игрока
+           * /jebcape list          - у кого сейчас плащ
            */
-          public class JebCapePlugin extends JavaPlugin implements Listener {
+          public class JebCapePlugin extends JavaPlugin implements Listener, TabExecutor {
 
               private static final String CAPE_OWNER = "jeb_";
+              private static final int MAX_HOLDERS = 4;
 
               private final HttpClient http = HttpClient.newBuilder()
                       .connectTimeout(Duration.ofSeconds(5)).build();
 
+              private final Set<UUID> holders = ConcurrentHashMap.newKeySet();
               private volatile String capeUrl;
 
               @Override
               public void onEnable() {
+                  for (String s : getConfig().getStringList("holders")) {
+                      try {
+                          holders.add(UUID.fromString(s));
+                      } catch (IllegalArgumentException ignored) {
+                      }
+                  }
                   getServer().getPluginManager().registerEvents(this, this);
+                  var cmd = getCommand("jebcape");
+                  if (cmd != null) {
+                      cmd.setExecutor(this);
+                      cmd.setTabCompleter(this);
+                  }
                   Bukkit.getScheduler().runTaskAsynchronously(this, this::loadCape);
               }
+
+              private void saveHolders() {
+                  getConfig().set("holders", holders.stream().map(UUID::toString).collect(Collectors.toList()));
+                  saveConfig();
+              }
+
+              // ---------- события ----------
 
               @EventHandler
               public void onJoin(PlayerJoinEvent event) {
                   Player player = event.getPlayer();
+                  if (!holders.contains(player.getUniqueId())) return;
                   // Даём SkinsRestorer поставить скин, потом ставим плащ. Второй раз на всякий случай.
                   Bukkit.getScheduler().runTaskLater(this, () -> applyCape(player), 40L);
                   Bukkit.getScheduler().runTaskLater(this, () -> applyCape(player), 200L);
               }
 
+              // ---------- команды ----------
+
+              @Override
+              public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+                  if (!sender.isOp()) {
+                      msg(sender, "Только для операторов.");
+                      return true;
+                  }
+                  if (args.length == 0) {
+                      msg(sender, "Использование: /jebcape <take|give|remove|list> [ник]");
+                      return true;
+                  }
+
+                  switch (args[0].toLowerCase()) {
+                      case "take" -> {
+                          if (!(sender instanceof Player self)) {
+                              msg(sender, "Эту команду можно только из игры. Используйте give <ник>.");
+                              return true;
+                          }
+                          grant(sender, self);
+                      }
+                      case "give" -> {
+                          if (args.length < 2) {
+                              msg(sender, "Использование: /jebcape give <ник>");
+                              return true;
+                          }
+                          Player target = Bukkit.getPlayerExact(args[1]);
+                          if (target == null) {
+                              msg(sender, "Игрок " + args[1] + " не в сети.");
+                              return true;
+                          }
+                          grant(sender, target);
+                      }
+                      case "remove" -> {
+                          if (args.length >= 2) {
+                              revoke(sender, args[1]);
+                          } else if (sender instanceof Player self) {
+                              revoke(sender, self.getName());
+                          } else {
+                              msg(sender, "Использование: /jebcape remove <ник>");
+                          }
+                      }
+                      case "list" -> {
+                          if (holders.isEmpty()) {
+                              msg(sender, "Плащ сейчас ни у кого (0/" + MAX_HOLDERS + ").");
+                          } else {
+                              List<String> names = new ArrayList<>();
+                              for (UUID id : holders) {
+                                  String name = Bukkit.getOfflinePlayer(id).getName();
+                                  names.add(name != null ? name : id.toString());
+                              }
+                              msg(sender, "Плащ у (" + holders.size() + "/" + MAX_HOLDERS + "): " + String.join(", ", names));
+                          }
+                      }
+                      default -> msg(sender, "Использование: /jebcape <take|give|remove|list> [ник]");
+                  }
+                  return true;
+              }
+
+              private void grant(CommandSender sender, Player target) {
+                  if (!target.isOp()) {
+                      msg(sender, target.getName() + " не оператор, плащ только для операторов.");
+                      return;
+                  }
+                  if (holders.contains(target.getUniqueId())) {
+                      msg(sender, "У " + target.getName() + " уже есть плащ.");
+                      return;
+                  }
+                  if (holders.size() >= MAX_HOLDERS) {
+                      msg(sender, "Лимит исчерпан: плащ уже у " + MAX_HOLDERS + " игроков. Сначала снимите у кого-то: /jebcape remove <ник>");
+                      return;
+                  }
+                  holders.add(target.getUniqueId());
+                  saveHolders();
+                  applyCape(target);
+                  msg(sender, "Плащ выдан: " + target.getName() + " (" + holders.size() + "/" + MAX_HOLDERS + ").");
+              }
+
+              private void revoke(CommandSender sender, String name) {
+                  UUID id;
+                  Player online = Bukkit.getPlayerExact(name);
+                  if (online != null) {
+                      id = online.getUniqueId();
+                  } else {
+                      OfflinePlayer off = Bukkit.getOfflinePlayerIfCached(name);
+                      if (off == null) {
+                          msg(sender, "Игрок " + name + " не найден.");
+                          return;
+                      }
+                      id = off.getUniqueId();
+                  }
+
+                  if (!holders.remove(id)) {
+                      msg(sender, "У " + name + " нет плаща.");
+                      return;
+                  }
+                  saveHolders();
+                  if (online != null) removeCape(online);
+                  msg(sender, "Плащ снят с " + name + " (" + holders.size() + "/" + MAX_HOLDERS + ").");
+              }
+
+              @Override
+              public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+                  if (!sender.isOp()) return List.of();
+                  if (args.length == 1) {
+                      return List.of("take", "give", "remove", "list").stream()
+                              .filter(s -> s.startsWith(args[0].toLowerCase())).collect(Collectors.toList());
+                  }
+                  if (args.length == 2 && (args[0].equalsIgnoreCase("give") || args[0].equalsIgnoreCase("remove"))) {
+                      return Bukkit.getOnlinePlayers().stream().map(Player::getName)
+                              .filter(s -> s.toLowerCase().startsWith(args[1].toLowerCase())).collect(Collectors.toList());
+                  }
+                  return List.of();
+              }
+
+              private static void msg(CommandSender sender, String text) {
+                  sender.sendMessage(Component.text(text));
+              }
+
+              // ---------- плащ ----------
+
               private void applyCape(Player player) {
-                  if (!player.isOnline()) return;
+                  if (!player.isOnline() || !player.isOp()) return;
+                  if (!holders.contains(player.getUniqueId())) return;
 
                   if (capeUrl == null) {
                       Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
@@ -129,11 +291,18 @@ jobs:
                       });
                       return;
                   }
+                  setCape(player, capeUrl);
+              }
 
+              private void removeCape(Player player) {
+                  if (player.isOnline()) setCape(player, null);
+              }
+
+              /** url == null -> убрать плащ. Скин в профиле остаётся как есть. */
+              private void setCape(Player player, String url) {
                   try {
                       PlayerProfile profile = player.getPlayerProfile();
 
-                      // Берём уже стоящие текстуры (скин от SkinsRestorer) и меняем в них только плащ
                       JsonObject root = new JsonObject();
                       for (ProfileProperty prop : profile.getProperties()) {
                           if (prop.getName().equals("textures")) {
@@ -145,9 +314,14 @@ jobs:
                       }
                       JsonObject textures = root.has("textures")
                               ? root.getAsJsonObject("textures") : new JsonObject();
-                      JsonObject cape = new JsonObject();
-                      cape.addProperty("url", capeUrl);
-                      textures.add("CAPE", cape);
+
+                      if (url != null) {
+                          JsonObject cape = new JsonObject();
+                          cape.addProperty("url", url);
+                          textures.add("CAPE", cape);
+                      } else {
+                          textures.remove("CAPE");
+                      }
                       root.add("textures", textures);
 
                       String value = Base64.getEncoder().encodeToString(
@@ -155,7 +329,7 @@ jobs:
                       profile.setProperty(new ProfileProperty("textures", value));
                       player.setPlayerProfile(profile);
                   } catch (Exception e) {
-                      getLogger().warning("Не удалось поставить плащ игроку " + player.getName() + ": " + e);
+                      getLogger().warning("Не удалось изменить плащ игроку " + player.getName() + ": " + e);
                   }
               }
 
